@@ -1,5 +1,11 @@
 #!/bin/sh
 
+{
+# The rest of this script is one group in braces. The shell reads a group up to
+# its closing brace before it runs any of it. Piped in from curl, a download
+# that stops early is then a syntax error and nothing runs. Read line by line,
+# the shell would run the part that arrived.
+
 set -eu
 
 LINKERD2_VERSION=${LINKERD2_VERSION:-L5D2_EDGE_VERSION}
@@ -126,3 +132,4 @@ rm -r "$tmpdir"
 echo "Linkerd ${LINKERD2_VERSION} was successfully installed 🎉"
 echo ""
 happyexit
+}
