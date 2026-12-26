@@ -1,0 +1,190 @@
+# Temporary proof workflow. Lives only on a proof branch of the fork; not part of the pull request.
+# Jobs lint, build and install are the steps of .github/workflows/install.yml (which runs on pull_request only).
+name: proof
+
+on:
+  push:
+    branches:
+    - proof-install-incomplete-download
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint install script
+    runs-on: ubuntu-latest
+    steps:
+    - uses: linkerd/dev/actions/setup-tools@v48
+    - name: Checkout code
+      uses: actions/checkout@v6
+
+    - name: Lint install script
+      run: |
+        shellcheck --version
+        make shellcheck
+
+  build:
+    name: Build install script
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+      with:
+        fetch-depth: 5
+
+    - name: Build scripts
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        make build-run.linkerd.io
+
+    - name: Build the scripts of main the same way, for comparison
+      run: |
+        ver=$(grep VERSION= tmp/run.linkerd.io/public/install-edge | sed 's/.*:-\(.*\)\}.*/\1/')
+        echo "version: $ver"
+        mkdir before
+        for f in install install-edge; do
+          git show a3ad34f38973429ca5bec985e27b5b7a92b6c5c9:run.linkerd.io/public/$f | sed "s/L5D2_EDGE_VERSION/$ver/g" > before/$f
+          diff before/$f tmp/run.linkerd.io/public/$f || true
+        done
+        sha256sum before/* tmp/run.linkerd.io/public/install*
+
+    - uses: actions/upload-artifact@v6.0.0
+      with:
+        name: run.linkerd.io
+        path: tmp/run.linkerd.io/public
+
+    - uses: actions/upload-artifact@v6.0.0
+      with:
+        name: before
+        path: before
+
+  install:
+    name: Test install for ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macOS-latest, windows-latest]
+    needs: [build]
+
+    steps:
+    - uses: actions/download-artifact@v7.0.0
+      with:
+        name: run.linkerd.io
+
+    - name: Show what was downloaded
+      shell: bash
+      run: |
+        ls -la
+        find run.linkerd.io/install* || echo "find exit $?"
+
+    - name: Test install script execution
+      shell: bash
+      run: |
+        for script in $(find run.linkerd.io/install*); do
+          [ $(uname -s) = "Darwin" ] && statcmd="stat -f %m" || statcmd="stat -c %Y"
+          sh ${script}
+          set -x
+          client=$(~/.linkerd2/bin/linkerd version --client --short)
+          expected=$(cat ${script} | grep VERSION= | sed 's/.*:-\(.*\)\}.*/\1/')
+          [ "$client" = "$expected" ]
+          orig_mtime=$(${statcmd} ~/.linkerd2/bin/linkerd-${expected})
+          # re-run should not re-download
+          sh ${script}
+          new_mtime=$(${statcmd} ~/.linkerd2/bin/linkerd-${expected})
+          [ "${orig_mtime}" = "${new_mtime}" ]
+          # breaking the sha hash forces a redownload
+          echo "x" >> ~/.linkerd2/bin/linkerd-${expected}
+          sh ${script}
+          new_mtime=$(${statcmd} ~/.linkerd2/bin/linkerd-${expected})
+          [ "${orig_mtime}" != "${new_mtime}" ]
+        done
+
+  real:
+    name: Real install, piped and as a file, on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macOS-latest, windows-latest]
+    needs: [build]
+
+    steps:
+    - uses: actions/download-artifact@v7.0.0
+      with:
+        name: run.linkerd.io
+        path: new
+
+    - name: The fixed scripts, with the real download
+      shell: bash
+      run: |
+        ls -la "$(command -v sh)" || true
+        for name in install-edge install; do
+          expected=$(grep VERSION= new/$name | sed 's/.*:-\(.*\)\}.*/\1/')
+          for how in pipe file; do
+            rm -rf ~/.linkerd2
+            if [ $how = pipe ]; then cat new/$name | sh; else sh new/$name; fi
+            echo "$name $how: exit $?"
+            client=$(~/.linkerd2/bin/linkerd version --client --short)
+            echo "$name $how: installed client reports $client, expected $expected"
+            [ "$client" = "$expected" ]
+            # a second run finds the version and downloads nothing
+            if [ $how = pipe ]; then cat new/$name | sh > second.txt 2>&1; else sh new/$name > second.txt 2>&1; fi
+            grep -q "was already downloaded" second.txt
+            echo "$name $how: second run says already downloaded"
+          done
+          # an incomplete copy must run nothing
+          rm -rf ~/.linkerd2
+          lines=$(wc -l < new/$name)
+          for n in 10 40 100 $((lines - 1)); do
+            rc=0; head -n $n new/$name | sh > cut.txt 2>&1 || rc=$?
+            echo "$name head -n $n: exit $rc: $(tail -n 1 cut.txt)"
+            [ $rc -ne 0 ]
+            [ ! -e ~/.linkerd2 ]
+          done
+        done
+
+  cuts:
+    name: Every cut with sh on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macOS-latest]
+    needs: [build]
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v6
+
+    - uses: actions/download-artifact@v7.0.0
+      with:
+        name: run.linkerd.io
+        path: new
+
+    - uses: actions/download-artifact@v7.0.0
+      with:
+        name: before
+        path: before
+
+    - name: Which sh
+      run: |
+        uname -a
+        ls -la /bin/sh
+        sh --version 2>&1 | head -n 1 || true
+        dpkg -s dash 2>/dev/null | grep Version || true
+
+    - name: Every cut, main and fixed
+      run: |
+        mkdir out
+        for f in install-edge install; do
+          python3 .github/proof/cuts-runner.py before/$f out/before-$f.json
+          python3 .github/proof/cuts-runner.py new/$f out/after-$f.json
+        done
+
+    - uses: actions/upload-artifact@v6.0.0
+      with:
+        name: cuts-${{ matrix.os }}
+        path: out
